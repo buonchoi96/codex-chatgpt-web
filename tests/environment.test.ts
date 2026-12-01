@@ -31,6 +31,69 @@ function filesystemEnvironmentXml(permissionProfileXml: string): string {
 </environment_context>`;
 }
 
+test("full-access same-turn broker accepts compacted project-root changes but not cwd or sandbox changes", async () => {
+  const codexHome = mkdtempSync(join(tmpdir(), "broker-autocompact-env-"));
+  temporaryRoots.push(codexHome);
+  const endpoint=defaultBrokerEndpoint(codexHome);
+  const broker=TurnBroker.forSocket(endpoint);
+  const secondary=join(root,"other-project");
+  const grant={type:"dangerFullAccess" as const};
+  const source={
+    cwd:root,roots:[root,secondary],writableRoots:[root,secondary],
+    sandboxPolicy:grant,tools:[] as CodexTool[],
+  };
+  const token=await broker.register(source,30_000);
+  try {
+    // Auto-compaction may restore project folders in a different order,
+    // or omit one context-only root. Full Access permissions are unchanged.
+    expect(()=>broker.updateEnvironment(token,{
+      ...source,roots:[secondary,root],writableRoots:[secondary,root],
+    })).not.toThrow();
+    expect(()=>broker.updateEnvironment(token,{
+      ...source,roots:[root],writableRoots:[root],
+    })).not.toThrow();
+    expect(()=>broker.updateEnvironment(token,{
+      ...source,cwd:secondary,
+    })).toThrow("environment changed");
+    expect(()=>broker.updateEnvironment(token,{
+      ...source,sandboxPolicy:{type:"readOnly",networkAccess:false},
+      writableRoots:[],
+    })).toThrow("environment changed");
+  }finally{
+    broker.revoke(token);
+    await broker.close();
+  }
+});
+
+test("restricted same-turn broker compares root sets without relaxing filesystem grants",async()=>{
+  const codexHome=mkdtempSync(join(tmpdir(),"broker-restricted-env-"));
+  temporaryRoots.push(codexHome);
+  const broker=TurnBroker.forSocket(defaultBrokerEndpoint(codexHome));
+  const secondary=join(root,"other-project");
+  const source={
+    cwd:root,roots:[root,secondary],writableRoots:[root,secondary],
+    sandboxPolicy:{type:"workspaceWrite" as const,writableRoots:[root,secondary],networkAccess:false},
+    tools:[] as CodexTool[],
+  };
+  const token=await broker.register(source,30_000);
+  try{
+    expect(()=>broker.updateEnvironment(token,{
+      ...source,roots:[secondary,root],writableRoots:[secondary,root],
+      sandboxPolicy:{...source.sandboxPolicy,writableRoots:[secondary,root]},
+    })).not.toThrow();
+    expect(()=>broker.updateEnvironment(token,{
+      ...source,roots:[root],writableRoots:[root],
+      sandboxPolicy:{...source.sandboxPolicy,writableRoots:[root]},
+    })).toThrow("environment changed");
+    expect(()=>broker.updateEnvironment(token,{
+      ...source,sandboxPolicy:{...source.sandboxPolicy,networkAccess:true},
+    })).toThrow("environment changed");
+  }finally{
+    broker.revoke(token);
+    await broker.close();
+  }
+});
+
 const dangerFullAccessProfileXml = `<permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile>`;
 const workspaceWriteProfileXml = `<permission_profile type="managed"><file_system type="restricted"><entry access="read"><special>:root</special></entry><entry access="write"><path>${root}</path></entry><entry access="write"><special>:slash_tmp</special></entry><entry access="write"><special>:tmpdir</special></entry><entry access="read"><path>${root}/.git</path></entry></file_system></permission_profile>`;
 const readOnlyProfileXml = `<permission_profile type="managed"><file_system type="restricted"><entry access="read"><special>:root</special></entry></file_system></permission_profile>`;

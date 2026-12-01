@@ -2,7 +2,7 @@ import { CHATGPT_WEB_ADAPTER_HEARTBEAT_MS, chatGptWebTraceId, createChatGptWebAd
 import { closeChatGptBrowserWorkers } from "./adapters/chatgpt-web/browser-worker";
 import { closeTurnBrokers, TurnBroker } from "./adapters/chatgpt-web/turn-broker";
 import { timingSafeEqual } from "node:crypto";
-import { chatGptTurnSessions, bindAcceptedCompactionSource } from "./adapters/chatgpt-web/turn-execution";
+import { chatGptTurnSessions, bindAcceptedCompactionSource, chatGptInstructionLineage } from "./adapters/chatgpt-web/turn-execution";
 import {
   cancelAllStructuredCompactions,
   cancelStructuredCompactionNativeTurn,
@@ -855,8 +855,15 @@ export async function responseRequest(
   }
   const queue = new AsyncEventQueue<AdapterEvent>();
   const abort = new AbortController();
-  if (req.signal.aborted) abort.abort();
-  else req.signal.addEventListener("abort", () => abort.abort(), { once: true });
+  // Codex may close the completed HTTP tool response while the associated
+  // browser still owns an unsettled native tool call. Only abort before a
+  // terminal response has been emitted to the native client.
+  let completedNativeTerminal = false;
+  const abortUnsettledObserver = (): void => {
+    if (!completedNativeTerminal) abort.abort();
+  };
+  if (req.signal.aborted) abortUnsettledObserver();
+  else req.signal.addEventListener("abort", abortUnsettledObserver, { once: true });
 
   const forwardAdapterEvent = (event: AdapterEvent): void => {
     options.onAdapterEvent?.(event);
@@ -941,6 +948,10 @@ export async function responseRequest(
       input: restored.input,
     };
     const retryParsed = parseRequest(retryBody);
+    // The result round from native Codex still uses its original canonical
+    // instruction. Preserve a trusted, in-memory source fingerprint so
+    // reattachment cannot absorb an unrelated same-turn user steering edit.
+    retryParsed._autoCompactSourceInstruction = chatGptInstructionLineage(activeParsed).current;
     // Do not silently run the compacted turn with a smaller tool registry:
     // deferred tool_search outputs may not be retained by the v1 summary.
     // This is a pre-dispatch failure, never permission to recreate that tool.
@@ -1052,7 +1063,7 @@ export async function responseRequest(
       maps.toolNsMap,
       maps.freeformToolNames,
       maps.toolSearchToolNames,
-      () => abort.abort(),
+      abortUnsettledObserver,
       2_000,
       {
         hideThinkingSummary: parsed.options.hideThinkingSummary,
@@ -1063,7 +1074,10 @@ export async function responseRequest(
         onCompletedResponse: rememberCompletedResponse,
         // Emits only when a terminal SSE event was actually enqueued,
         // not when the browser finished. Not a client ACK.
-        onTerminal: status => console.info(`[chatgpt-web] responses_sse_terminal trace=${traceId ?? "unknown"} status=${status}`),
+        onTerminal: status => {
+          if (status === "completed") completedNativeTerminal = true;
+          console.info(`[chatgpt-web] responses_sse_terminal trace=${traceId ?? "unknown"} status=${status}`);
+        },
       },
     );
     return new Response(stream, {

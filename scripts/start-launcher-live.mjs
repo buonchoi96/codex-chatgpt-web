@@ -1,11 +1,11 @@
 /**
  * Start Codex Web GPT from source with an EXISTING production profile.
  *
- * No file watchers, HMR, restart loops, or automatic profile initialization.
+ * No HMR, in-process restart loop, or automatic profile initialization. An external recovery watcher may run.
  * Refuses to start if an existing launcher or its runtime children are alive.
  */
-import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -212,6 +212,44 @@ function runBun(args, env) {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
+/**
+ * The watcher deliberately runs in a detached process group. Ctrl+C and
+ * restarting app:live must not destroy the incident queue or cause resubmission.
+ * It exclusively owns its lock; a duplicate watcher immediately exits.
+ */
+function ensureRecoveryWatcher(coreHome, env) {
+  if (process.env.CODEX_AUTO_RECOVERY_ENABLED === "0") {
+    console.log("[app:live] Auto-recovery watcher disabled by environment override.");
+    return;
+  }
+  const root = join(coreHome, "auto-recovery");
+  mkdirSync(root, { recursive: true });
+  const lockPath = join(root, "watcher.lock");
+  if (isFile(lockPath)) {
+    try {
+      const owner = JSON.parse(readFileSync(lockPath, "utf8"));
+      if (pidAlive(owner.pid)) {
+        console.log("[app:live] Existing auto-recovery watcher PID " + owner.pid + " retained.");
+        return;
+      }
+    } catch { /* watcher revalidates the stale lock itself */ }
+  }
+  const logPath = join(root, "watcher.log");
+  const fd = openSync(logPath, "a");
+  try {
+    const child = spawn(BUN, ["run", "scripts/auto-recovery.ts", "watch"], {
+      cwd: ROOT, env, detached: true, windowsHide: true,
+      stdio: ["ignore", fd, fd],
+    });
+    if (!child.pid) fail("Could not start the auto-recovery watcher");
+    child.unref();
+    console.log("[app:live] Auto-recovery watcher started PID " + child.pid
+      + "; journal and logs: " + root);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function main() {
   if (process.platform !== "win32") fail("app:live is only configured for Windows");
   const coreHome = resolveCoreHome();
@@ -221,7 +259,7 @@ function main() {
   console.log(`[app:live] LIVE core home: ${coreHome}`);
   console.log(`[app:live] LIVE launcher data: ${userData}`);
   console.log(`[app:live] Codex home: ${process.env.CODEX_HOME || "(default Codex home)"}`);
-  console.log("[app:live] No watchers, HMR, or automatic restart.");
+  console.log("[app:live] No HMR or in-process auto-restart; detached recovery watcher can manage external incidents.");
 
   if (DIAGNOSE) {
     console.log("[app:live] Profile discovery succeeded. --diagnose makes no changes or process checks.");
@@ -250,6 +288,7 @@ function main() {
   // Guard again after build in case the installed LIVE app was opened meanwhile.
   assertNoInstalledLauncher();
   assertNoOwnedRuntime(coreHome);
+  ensureRecoveryWatcher(coreHome, env);
   console.log("[app:live] Starting the one-shot source launcher using LIVE production profile.");
   runBun(["run", "--cwd", "launcher", "start"], env);
 }

@@ -256,11 +256,28 @@ function retiredTurnLabel(traceId: string): string {
 }
 
 function environmentIdentity(environment: ChatGptTurnEnvironment): string {
+  // The invariant is the security boundary, not the array ordering of
+  // project-context folders. Native Codex can reorder workspace_roots after
+  // an automatic compaction without changing the live turn's authority.
+  // Normalize Windows path casing and root-set order before comparison.
+  const pathKey = (path: string): string => {
+    const value = resolve(path);
+    return process.platform === "win32" ? value.toLowerCase() : value;
+  };
+  const sortedPaths = (paths: readonly string[]) => [...new Set(paths.map(pathKey))].sort();
+  const policy = environment.sandboxPolicy;
   return JSON.stringify({
-    cwd: environment.cwd,
-    roots: environment.roots,
-    writableRoots: environment.writableRoots,
-    sandboxPolicy: environment.sandboxPolicy,
+    cwd: pathKey(environment.cwd),
+    // Full-access roots describe the task's project context, not its
+    // filesystem grant. They may change shape after compaction without
+    // broadening capabilities. Restricted modes retain exact membership.
+    ...(policy.type === "dangerFullAccess" ? {} : {
+      roots: sortedPaths(environment.roots),
+      writableRoots: sortedPaths(environment.writableRoots),
+    }),
+    sandboxPolicy: policy.type === "workspaceWrite"
+      ? { ...policy, writableRoots: sortedPaths(policy.writableRoots) }
+      : policy,
   });
 }
 

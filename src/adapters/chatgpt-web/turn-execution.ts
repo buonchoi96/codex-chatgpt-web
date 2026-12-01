@@ -611,6 +611,47 @@ export class ChatGptTurnSessions {
     return session;
   }
 
+  private canReattachNativeToolResult(
+    session: ChatGptTurnSession,
+    nativeTurnId: string | undefined,
+    nativeThreadId: string | undefined,
+    instruction: ChatGptInstructionLineage | undefined,
+    incoming: CodexParsedRequest | undefined,
+  ): boolean {
+    if (!session.isActive() || !nativeTurnId || !nativeThreadId || !incoming
+      || session.nativeTurnId !== nativeTurnId
+      || session.nativeThreadId !== nativeThreadId) return false;
+    // A canonical new instruction can legitimately contain the preceding
+    // call's result. It must still supersede/steer the old turn.
+    if (instruction && session.instruction
+      && instruction.current !== session.instruction
+      && instruction.predecessors.has(session.instruction)) return false;
+    const trustedSource=session.runtime.usageInput?._autoCompactSourceInstruction;
+    if (trustedSource && instruction
+      && instruction.current !== trustedSource
+      && instruction.current !== session.instruction) return false;
+    const calls = session.outstanding();
+    if (calls.length === 0) return false;
+    const results = incoming.context.messages.filter(message => message.role === "toolResult");
+    return calls.every(call => results.filter(result => result.toolCallId === call.callId).length === 1);
+  }
+
+  private reattachNativeToolResult(key: string, session: ChatGptTurnSession, reason: string): ChatGptTurnSession {
+    if (!this.entries.has(key) && this.entries.size + this.steeringReservations.size >= this.maxEntries)
+      throw new Error("ChatGPT native tool-result alias journal is full");
+    // No new tool invocation or browser Send: this only reattaches the
+    // verified native result observer to its original physical turn.
+    session.adoptExecution(key);
+    this.entries.set(key, session);
+    session.touch();
+    console.info("[chatgpt-web] native_tool_result_reattached " + JSON.stringify({
+      traceId: session.traceId ?? "unknown",
+      pendingTools: session.outstanding().length,
+      reason,
+    }));
+    return session;
+  }
+
   async getOrCreateAfterOwnerRetirement(
     key: string,
     ownerKey: string,
@@ -629,6 +670,23 @@ export class ChatGptTurnSessions {
       const existing = this.entries.get(key);
       if (existing) {
         if (existing.supersededError) throw existing.supersededError;
+        // The original (uncompacted) Codex key may still point at a
+        // deterministic pre-Send canonical-budget error. The adapter retries
+        // after local auto-compaction under a different key, then emits a
+        // real native command. When its result arrives, do not replay that
+        // obsolete pre-Send error and retire the active compacted broker.
+        const stalePreSend = existing.runtime.submission?.phase === "prepared"
+          && existing.settledOutcome()?.type === "error";
+        if (stalePreSend) {
+          const compactedOwner = [...this.entries].find(([otherKey, session]) =>
+            otherKey !== key && session !== existing && session.ownerKey === ownerKey
+            && this.canReattachNativeToolResult(session, nativeTurnId, nativeThreadId,
+              instruction, steeringInput));
+          if (compactedOwner) {
+            return this.reattachNativeToolResult(key, compactedOwner[1],
+              "stale_pre_send_compaction_key");
+          }
+        }
         existing.touch();
         return existing;
       }
@@ -642,6 +700,14 @@ export class ChatGptTurnSessions {
       ));
       if (activeOwner) {
         const [ownedKey, ownedSession] = activeOwner;
+        // A completed native command can return on a different logical
+        // key after same-turn auto-compaction. Strong native identity plus
+        // the exact pending call IDs authorizes reattachment, not re-execution.
+        if (this.canReattachNativeToolResult(ownedSession, nativeTurnId,
+          nativeThreadId, instruction, steeringInput)) {
+          return this.reattachNativeToolResult(key, ownedSession,
+            "same_native_turn_compaction_revision");
+        }
         if (ownedSession.isActive() && instruction && ownedSession.instruction
           && instruction.current !== ownedSession.instruction) {
           if (!instruction.predecessors.has(ownedSession.instruction)) throw chatGptTurnSupersededError();
@@ -730,6 +796,69 @@ export class ChatGptTurnSessions {
     const session = this.conversationHeads.get(conversationKey);
     session?.touch();
     return session;
+  }
+
+  /**
+   * Fallback for an exact native /compact arriving after its browser response
+   * lost retained-conversation indexation (checkpoint epoch, source cleanup).
+   * Native Codex has already executed the command and supplied its result IN
+   * the compaction request; never allow a fresh-summary fallback to strand
+   * that command behind the MCP's 90-second response deadline.
+   *
+   * Not a general history search: require the original owner, native task,
+   * model/effort, authenticated source instruction, and every pending call ID.
+   * Missing/ambiguous proof must not authorize tool delivery or a second Send.
+   */
+  findActiveNativeCompactionSource(
+    parsed: CodexParsedRequest,
+    ownerKey: string,
+  ): ChatGptTurnSession | undefined {
+    if (!parsed._compactionRequest) return undefined;
+    const identity = extractChatGptTurnIdentity(parsed);
+    if (!identity.threadId || !identity.turnId) return undefined;
+    const revision = extractChatGptCompactionSourceRevision(parsed);
+    const results = parsed.context.messages.filter(message => message.role === "toolResult");
+    const candidates = [...new Set(this.entries.values())].filter(session => {
+      if (!session.isActive() || session.ownerKey !== ownerKey
+        || session.nativeThreadId !== identity.threadId
+        || session.nativeTurnId !== identity.turnId
+        || session.runtime.mode !== "tools") return false;
+      const original = session.runtime.usageInput;
+      if (!original || original._compactionRequest
+        || original.modelId !== parsed.modelId
+        || original.options.reasoning !== parsed.options.reasoning) return false;
+      const sourceRevision = chatGptTurnUserRevisionHistory(original).at(-1);
+      if (!sourceRevision || JSON.stringify(sourceRevision.content) !== JSON.stringify(revision.content)
+        || (revision.itemId && sourceRevision.itemId && revision.itemId !== sourceRevision.itemId)
+        // Authenticated /goal continuations can retain a source human item
+        // from an earlier native turn; compare source identity to source
+        // identity, not to the new task's turn_id.
+        || (revision.turnId && sourceRevision.turnId && revision.turnId !== sourceRevision.turnId)) return false;
+      const outstanding = session.outstanding();
+      return outstanding.length > 0 && outstanding.every(call =>
+        results.filter(result => result.toolCallId === call.callId).length === 1);
+    });
+    if (candidates.length !== 1) return undefined;
+    const session = candidates[0]!;
+    session.touch();
+    return session;
+  }
+
+  /** Safety-only signal: a same-native-turn tool still owns the browser, but
+   * the compact request has not supplied enough provenance to settle it.
+   * Fallback must not start a competing browser or silently abandon the tool. */
+  hasUnresolvedNativeCompactionToolOwner(
+    parsed: CodexParsedRequest,
+    ownerKey: string,
+  ): boolean {
+    if (!parsed._compactionRequest) return false;
+    const identity = extractChatGptTurnIdentity(parsed);
+    if (!identity.threadId || !identity.turnId) return false;
+    return [...new Set(this.entries.values())].some(session =>
+      session.isActive() && session.ownerKey === ownerKey
+      && session.nativeThreadId === identity.threadId
+      && session.nativeTurnId === identity.turnId
+      && session.runtime.mode === "tools" && session.outstanding().length > 0);
   }
 
   /** Wait for a retained conversation epoch that has been detached but not physically released. */

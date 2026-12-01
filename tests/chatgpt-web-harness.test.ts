@@ -10,6 +10,7 @@ import { ChatGptWebAdapterError, chatGptStoppedThinkingError, chatGptResponseInc
 import { ChatGptCompletionTracker, chatGptImageFilePayloads, chatGptPromptFilePayloads, chatGptTurnIsComplete } from "../src/adapters/chatgpt-web/browser-worker";
 import { ChatGptBrowserWorker, type BrowserTurn } from "../src/adapters/chatgpt-web/browser-worker";
 import { chatGptConversationKey } from "../src/adapters/chatgpt-web/conversation-key";
+import { settleActiveCompactionSource } from "../src/adapters/chatgpt-web/compaction-handoff";
 import { CHATGPT_TURN_REVISION_CONFLICT_MESSAGE, extractChatGptTurnEnvironment, extractChatGptTurnIdentity, extractChatGptTurnUserRevision, priorChatGptAbortedTurnIds } from "../src/adapters/chatgpt-web/environment";
 import { CHATGPT_WEB_ADAPTER_HEARTBEAT_MS, chatGptWebExecutionNamespace, chatGptWebTraceId, createChatGptWebAdapter } from "../src/adapters/chatgpt-web/index";
 import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer } from "../src/adapters/chatgpt-web/markdown";
@@ -931,6 +932,198 @@ describe("ChatGPT outer-native harness v4", () => {
     expect(() => chatGptTurnExecutionKey(parsed(environmentXml))).toThrow("requires native Codex turn_id metadata");
   });
 
+  test("native compaction recovers an unindexed active broker from exact native identity and tool receipt", async () => {
+    const sessions = new ChatGptTurnSessions();
+    const original = rawWireRequest(environmentXml);
+    const compaction = structuredClone(original);
+    compaction._compactionRequest = true;
+    const result = {
+      role: "toolResult" as const, toolCallId: "call_compaction_awaiting",
+      toolName: "exec_command", content: JSON.stringify({ output: "completed", exit_code: 0 }),
+      isError: false, timestamp: Date.now(),
+    };
+    compaction.context.messages.push(result);
+    (compaction._rawBody as { input: unknown[] }).input.push(
+      { type: "function_call", call_id: result.toolCallId, name: "exec_command", arguments: "{}" },
+      { type: "function_call_output", call_id: result.toolCallId, output: result.content },
+    );
+    const session = sessions.getOrCreate("canonical-pre-compaction-key", () => ({
+      mode: "tools" as const, token: new Promise<string>(() => {}),
+      externalProgress: new ChatGptExternalTurnProgress(),
+      browser: new Promise<string>(() => {}),
+      physicalSettlement: new Promise<void>(() => {}),
+      trace: new ChatGptTraceFeed(), text: new ChatGptTextFeed(),
+      usageInput: original,
+      cancel: () => {},
+    }), "native-compact-source", "native-ownership-key",
+    "turn_test_123", "thread_test_123", chatGptInstructionLineage(original).current);
+    session.setOutstanding([{
+      callId: result.toolCallId, wireName: "exec_command", freeform: false,
+      arguments: { cmd: "echo completed" },
+    }]);
+    // No retained conversation head and no need to create a second browser Send.
+    expect(sessions.findConversationHead("not-the-canonical-conversation")).toBeUndefined();
+    expect(sessions.findActiveNativeCompactionSource(compaction, "native-ownership-key")).toBe(session);
+    const foreign = structuredClone(compaction);
+    (foreign._rawBody as { client_metadata: Record<string, string> })
+      .client_metadata["x-codex-turn-metadata"] = JSON.stringify({
+        thread_id: "foreign-thread", turn_id: "turn_test_123",
+      });
+    expect(sessions.findActiveNativeCompactionSource(foreign, "native-ownership-key")).toBeUndefined();
+    const missing = structuredClone(compaction);
+    missing.context.messages = missing.context.messages.filter(message =>
+      message.role !== "toolResult");
+    expect(sessions.findActiveNativeCompactionSource(missing, "native-ownership-key")).toBeUndefined();
+    expect(sessions.hasUnresolvedNativeCompactionToolOwner(missing, "native-ownership-key")).toBe(true);
+    const wrong = structuredClone(compaction);
+    (wrong._rawBody as { input: Array<{ type?: string; content?: unknown }> }).input[1]!
+      .content = [{ type: "input_text", text: "Another user instruction" }];
+    expect(sessions.findActiveNativeCompactionSource(wrong, "native-ownership-key")).toBeUndefined();
+    expect(sessions.hasUnresolvedNativeCompactionToolOwner(wrong, "native-ownership-key")).toBe(true);
+    expect(sessions.hasUnresolvedNativeCompactionToolOwner(foreign, "native-ownership-key")).toBe(false);
+    sessions.clear();
+  });
+
+  test("compaction delivers the exact already-executed native result before any fresh summary starts", async () => {
+    const endpoint = brokerTestEndpoint("compact-unindexed-native-" + process.pid + "-" + Date.now());
+    const broker = TurnBroker.forSocket(endpoint);
+    const original = rawWireRequest(environmentXml);
+    const sessions = new ChatGptTurnSessions();
+    const token = await broker.register(extractChatGptTurnEnvironment(original), 30_000, "native-compaction-proof");
+    try {
+      const claim = await callTurnBroker<{ bindingId: string }>(endpoint, {
+        method: "claim", token,
+      });
+      let received = false;
+      const invocation = callTurnBroker<BrokerToolResult>(endpoint, {
+        method: "invoke", bindingId: claim.bindingId, wireName: "exec_command",
+        freeform: false, arguments: { cmd: "already completed by native Codex" },
+      }, 10_000);
+      const batch = await broker.nextToolBatch(token);
+      expect(batch).toHaveLength(1);
+      const browser = invocation.then(receipt => {
+        received = true;
+        expect(receipt.structuredContent).toMatchObject({ output: "native complete", exit_code: 0 });
+        return "Source browser settled after native receipt";
+      });
+      const source = sessions.getOrCreate("nonindexed-source-key", () => ({
+        mode: "tools" as const, token: Promise.resolve(token),
+        browser, physicalSettlement: browser.then(() => {}),
+        externalProgress: new ChatGptExternalTurnProgress(),
+        trace: new ChatGptTraceFeed(), text: new ChatGptTextFeed(),
+        usageInput: original,
+        cancel: () => {},
+      }), "native-compaction-proof", "native-owner",
+      "turn_test_123", "thread_test_123", chatGptInstructionLineage(original).current);
+      if (source.runtime.mode !== "tools") throw new Error("Test requires tool-mode runtime");
+      source.runtime.externalProgress.recordToolBatch(batch.length);
+      source.setOutstanding(batch);
+      const compact = structuredClone(original);
+      compact._compactionRequest = true;
+      const result = {
+        role: "toolResult" as const, toolCallId: batch[0]!.callId,
+        toolName: "exec_command", isError: false,
+        content: JSON.stringify({ output: "native complete", exit_code: 0 }),
+        timestamp: Date.now(),
+      };
+      compact.context.messages.push(result);
+      (compact._rawBody as { input: unknown[] }).input.push(
+        { type: "function_call", name: "exec_command", call_id: result.toolCallId, arguments: "{}" },
+        { type: "function_call_output", call_id: result.toolCallId, output: result.content },
+      );
+      const verified = sessions.findActiveNativeCompactionSource(compact, "native-owner");
+      expect(verified).toBe(source);
+      expect(received).toBe(false);
+      const settled = await settleActiveCompactionSource(compact, verified!, broker);
+      expect(received).toBe(true);
+      expect(settled.answer).toContain("Source browser settled");
+      expect(source.outstanding()).toHaveLength(0);
+      expect(await invocation).toMatchObject({ structuredContent: { exit_code: 0 } });
+      // This test contains no second "invoke" and starts no new browser Send.
+      sessions.clear();
+    } finally {
+      broker.revoke(token);
+      await broker.close();
+    }
+  });
+
+  test("real adapter /compact fallback drains unindexed native tool before starting a fresh browser", async () => {
+    const endpoint = brokerTestEndpoint("compact-real-fallback-" + process.pid + "-" + Date.now());
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web", baseUrl: "browser://compaction-orphan-" + Date.now(),
+      chatgptWeb: {
+        brokerSocketPath: endpoint, browserHost: "launcher",
+        browserHostDescriptorPath: join(tempRoot, "compaction-orphan-launcher.json"),
+        localToolsEnabled: true, solAvailable: true, extraHighAvailable: true, proAvailable: true,
+      },
+    };
+    const broker = TurnBroker.forSocket(endpoint);
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run.bind(worker);
+    const original = rawWireRequest(environmentXml);
+    const token = await broker.register(extractChatGptTurnEnvironment(original), 30_000, "unindexed-active-source");
+    const namespace = chatGptWebExecutionNamespace(provider);
+    const ownerKey = namespace + ":" + chatGptThreadOwnershipKey(original);
+    let nativeReceiptDelivered = false;
+    let fallbackStarts = 0;
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      fallbackStarts += 1;
+      expect(nativeReceiptDelivered).toBe(true);
+      const summary = "Project state preserved after exact native command completion.";
+      turn.onTextDelta(summary);
+      return summary;
+    };
+    try {
+      const claim = await callTurnBroker<{ bindingId: string }>(endpoint, { method: "claim", token });
+      const invocation = callTurnBroker<BrokerToolResult>(endpoint, {
+        method: "invoke", bindingId: claim.bindingId, wireName: "exec_command",
+        freeform: false, arguments: { cmd: "already executed" },
+      }, 10_000);
+      const batch = await broker.nextToolBatch(token);
+      const sourceBrowser = invocation.then(() => {
+        nativeReceiptDelivered = true;
+        return "Old source done";
+      });
+      const source = chatGptTurnSessions.getOrCreate(namespace + ":unindexed-native-response", () => ({
+        mode: "tools" as const, token: Promise.resolve(token), browser: sourceBrowser,
+        physicalSettlement: sourceBrowser.then(() => {}),
+        externalProgress: new ChatGptExternalTurnProgress(),
+        trace: new ChatGptTraceFeed(), text: new ChatGptTextFeed(),
+        usageInput: original, cancel: () => {},
+      }), "unindexed-active-source", ownerKey, "turn_test_123", "thread_test_123",
+      chatGptInstructionLineage(original).current);
+      if (source.runtime.mode !== "tools") throw new Error("Invalid test runtime");
+      source.runtime.externalProgress.recordToolBatch(batch.length);
+      source.setOutstanding(batch);
+      const compact = structuredClone(original);
+      compact._compactionRequest = true;
+      const tool = {
+        role: "toolResult" as const, toolCallId: batch[0]!.callId,
+        toolName: "exec_command", content: JSON.stringify({ output: "done", exit_code: 0 }),
+        isError: false, timestamp: Date.now(),
+      };
+      compact.context.messages.push(tool);
+      (compact._rawBody as { input: unknown[] }).input.push(
+        { type: "function_call", name: "exec_command", call_id: tool.toolCallId, arguments: "{}" },
+        { type: "function_call_output", call_id: tool.toolCallId, output: tool.content },
+      );
+      const events: AdapterEvent[] = [];
+      await createChatGptWebAdapter(provider).runTurn!(compact,
+        { headers: new Headers() }, event => events.push(event));
+      expect(nativeReceiptDelivered).toBe(true);
+      expect(source.outstanding()).toHaveLength(0);
+      expect(fallbackStarts).toBe(1);
+      expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
+      expect(events.some(event => event.type === "error")).toBe(false);
+      await invocation;
+    } finally {
+      (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = originalRun;
+      chatGptTurnSessions.clear();
+      broker.revoke(token);
+      await broker.close();
+    }
+  });
+
   test("coalesces provider retries onto one browser runtime and preserves outstanding calls", () => {
     const sessions = new ChatGptTurnSessions();
     let starts = 0;
@@ -953,6 +1146,154 @@ describe("ChatGPT outer-native harness v4", () => {
     expect(starts).toBe(1);
     first.setOutstanding([{ callId: "call_1", wireName: "exec_command", freeform: false, arguments: { cmd: "pwd" } }]);
     expect(second.outstanding()).toEqual([{ callId: "call_1", wireName: "exec_command", freeform: false, arguments: { cmd: "pwd" } }]);
+  });
+
+  test("after auto-compaction, the same native turn reattaches a completed command result instead of retiring its broker", async () => {
+    const sessions=new ChatGptTurnSessions();
+    let starts=0,cancellations=0;
+    const runtime=()=>{
+      starts+=1;
+      return {
+        mode:"tools" as const,token:new Promise<string>(()=>{}),
+        externalProgress:new ChatGptExternalTurnProgress(),
+        browser:new Promise<string>(()=>{}),
+        physicalSettlement:new Promise<void>(()=>{}),
+        trace:new ChatGptTraceFeed(),text:new ChatGptTextFeed(),
+        cancel:()=>{cancellations+=1;},
+      };
+    };
+    const first=sessions.getOrCreate("compacted-context-key",runtime,
+      "auto-compact-browser","native-owner","native-turn-id","native-thread-id","compacted-user-revision");
+    first.setOutstanding([{callId:"call_exact-native-command",wireName:"exec_command",freeform:false,arguments:{cmd:"echo safe"}}]);
+    const source=rawWireRequest(environmentXml);
+    source.context.messages.push({
+      role:"toolResult",toolCallId:"call_exact-native-command",
+      toolName:"exec_command",content:"Command exited with code 0",
+      isError:false,timestamp:Date.now(),
+    });
+    const resumed=await sessions.getOrCreateAfterOwnerRetirement(
+      "original-codex-context-key","native-owner",runtime,"original-native",
+      undefined,"native-turn-id","native-thread-id",
+      {current:"uncompacted-user-revision",predecessors:new Set()},
+      source,
+    );
+    expect(resumed).toBe(first);
+    expect(starts).toBe(1);
+    expect(cancellations).toBe(0);
+    expect(resumed.outstanding().map(call=>call.callId)).toEqual(["call_exact-native-command"]);
+    const replay=await sessions.getOrCreateAfterOwnerRetirement(
+      "original-codex-context-key","native-owner",runtime);
+    expect(replay).toBe(first);
+    expect(starts).toBe(1);
+    sessions.clear();
+  });
+
+  test("auto-compacted command result bypasses the stale original pre-Send error key",async()=>{
+    const sessions=new ChatGptTurnSessions();
+    const rejected=sessions.getOrCreate("canonical-original",()=>({
+      mode:"tools" as const,token:Promise.resolve("retired-pre-send-token"),
+      externalProgress:new ChatGptExternalTurnProgress(),
+      browser:Promise.reject(new Error("canonical_context_budget_exceeded")),
+      physicalSettlement:Promise.resolve(),
+      submission:{phase:"prepared" as const},
+      trace:new ChatGptTraceFeed(),text:new ChatGptTextFeed(),
+      cancel:()=>{},
+    }),"original-preflight","owner","turn-auto","thread-auto","source-revision");
+    expect((await rejected.browserOutcome).type).toBe("error");
+    let started=0;
+    const active=()=>({
+      mode:"tools" as const,token:new Promise<string>(()=>{}),
+      externalProgress:new ChatGptExternalTurnProgress(),
+      browser:new Promise<string>(()=>{}),
+      physicalSettlement:new Promise<void>(()=>{}),
+      submission:{phase:"accepted" as const},
+      usageInput:Object.assign(rawWireRequest(environmentXml),{
+        _autoCompactSourceInstruction:"source-revision",
+      }),
+      trace:new ChatGptTraceFeed(),text:new ChatGptTextFeed(),
+      cancel:()=>{},
+    });
+    const compacted=sessions.getOrCreate("retry-compacted-context",()=>{
+      started+=1;
+      return active();
+    },"compacted-browser","owner","turn-auto","thread-auto","clipped-revision");
+    compacted.setOutstanding([{callId:"call_QhRMmh5MvZK0Tc7H_0-JaWFsZWcMfVrH",
+      wireName:"exec_command",freeform:false,arguments:{cmd:"echo safe"}}]);
+    const native=rawWireRequest(environmentXml);
+    native.context.messages.push({
+      role:"toolResult",toolCallId:"call_QhRMmh5MvZK0Tc7H_0-JaWFsZWcMfVrH",
+      toolName:"exec_command",content:"Command exited with code 0",
+      isError:false,timestamp:Date.now(),
+    });
+    const restored=await sessions.getOrCreateAfterOwnerRetirement(
+      "canonical-original","owner",active,"later-tool-result",undefined,
+      "turn-auto","thread-auto",
+      {current:"source-revision",predecessors:new Set()},native);
+    expect(restored).toBe(compacted);
+    expect(restored).not.toBe(rejected);
+    expect(sessions.find("canonical-original")).toBe(compacted);
+    expect(restored.outstanding()).toHaveLength(1);
+    expect(started).toBe(1);
+    sessions.clear();
+  });
+
+  test("trusted pre-compaction fingerprint refuses an unrelated same-turn instruction with a pending call",async()=>{
+    const sessions=new ChatGptTurnSessions();
+    const original=rawWireRequest(environmentXml);
+    original._autoCompactSourceInstruction="original-canonical-instruction";
+    const old=sessions.getOrCreate("compacted",()=>({
+      mode:"tools" as const,token:new Promise<string>(()=>{}),
+      externalProgress:new ChatGptExternalTurnProgress(),
+      browser:new Promise<string>(()=>{}),
+      physicalSettlement:new Promise<void>(()=>{}),
+      usageInput:original,
+      trace:new ChatGptTraceFeed(),text:new ChatGptTextFeed(),
+      cancel:()=>{},
+    }),"compacted-browser","same-owner","turn-id","thread-id","clipped-instruction");
+    old.setOutstanding([{callId:"call-strong-id",wireName:"exec_command",freeform:false,
+      arguments:{cmd:"echo safe"}}]);
+    const newInstruction=rawWireRequest(environmentXml);
+    newInstruction.context.messages.push({role:"toolResult",toolCallId:"call-strong-id",
+      toolName:"exec_command",content:"completed",isError:false,timestamp:Date.now()});
+    await expect(sessions.getOrCreateAfterOwnerRetirement(
+      "new-steering-revision","same-owner",()=>{throw new Error("unexpected browser start");},
+      "new-trace",undefined,"turn-id","thread-id",
+      {current:"unrelated-new-user-instruction",predecessors:new Set()},newInstruction,
+    )).rejects.toMatchObject({code:"client_cancelled"});
+    expect(sessions.find("new-steering-revision")).toBeUndefined();
+    expect(old.outstanding()).toHaveLength(1);
+    sessions.clear();
+  });
+
+  test("new user instruction still supersedes same-turn pending tool even when its result is present",async()=>{
+    const sessions=new ChatGptTurnSessions();
+    let cancelled=0,finishPhysical!:()=>void;
+    const start=()=>({
+      mode:"tools" as const,token:new Promise<string>(()=>{}),
+      externalProgress:new ChatGptExternalTurnProgress(),
+      browser:new Promise<string>(()=>{}),
+      physicalSettlement:new Promise<void>(resolve=>{finishPhysical=resolve;}),
+      trace:new ChatGptTraceFeed(),text:new ChatGptTextFeed(),
+      cancel:()=>{cancelled+=1;},
+    });
+    const old=sessions.getOrCreate("old-user-revision",start,
+      "old-trace","owner","same-turn","same-thread","original-instruction");
+    old.setOutstanding([{callId:"call_pending-steering",wireName:"exec_command",
+      freeform:false,arguments:{cmd:"echo safe"}}]);
+    const updated=rawWireRequest(environmentXml);
+    updated.context.messages.push({role:"toolResult",toolCallId:"call_pending-steering",
+      toolName:"exec_command",content:"Command ended",isError:false,timestamp:Date.now()});
+    const next=sessions.getOrCreateAfterOwnerRetirement(
+      "new-user-instruction","owner",start,"new-trace",undefined,"same-turn","same-thread",
+      {current:"actual-new-instruction",predecessors:new Set(["original-instruction"])},updated);
+    await Bun.sleep(0);
+    expect(cancelled).toBe(1);
+    // No premature alias and no result forwarded to superseded broker.
+    expect(sessions.find("new-user-instruction")).toBeUndefined();
+    finishPhysical();
+    const replacement=await next;
+    expect(replacement).not.toBe(old);
+    sessions.clear();
   });
 
   test("waits for completed browser cleanup before starting the next canonical instruction", async () => {

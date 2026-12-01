@@ -40,3 +40,15 @@ test("specific response errors outrank independent broker retirement", () => {
   });
   expect(submittedTurnFailure(session(progress), responseFailure)).toBe(responseFailure);
 });
+
+
+test("trusted environment authority mismatch is diagnosed precisely instead of a generic five-reconnect stream error",()=>{
+  const error=new Error("Codex turn environment changed during an active ChatGPT tool loop");
+  const diagnosed=submittedTurnFailure(session(new ChatGptExternalTurnProgress()),error);
+  expect(diagnosed).toBeInstanceOf(ChatGptWebAdapterError);
+  expect((diagnosed as ChatGptWebAdapterError).code).toBe("codex_turn_environment_changed");
+  expect((diagnosed as ChatGptWebAdapterError).status).toBe(409);
+  expect((diagnosed as ChatGptWebAdapterError).retryable).toBe(false);
+  expect(diagnosed.message).toContain("workspace or sandbox authority changed");
+  expect(diagnosed.message).not.toContain("ChatGPT stopped responding");
+});

@@ -406,6 +406,18 @@ export function submittedTurnFailure(session: ChatGptTurnSession, error: unknown
     }
   }
   if (normalized instanceof ChatGptWebAdapterError) return normalized;
+  if (normalized.message === "Codex turn environment changed during an active ChatGPT tool loop") {
+    // The broker rejected a changed native filesystem/sandbox authority,
+    // not a missing ChatGPT browser response. Report the authoritative
+    // safety mismatch instead of misdiagnosing it as an upstream stream
+    // disconnect. Never replay an already executed command automatically.
+    return new ChatGptWebAdapterError(
+      "Native Codex workspace or sandbox authority changed while a tool result was pending. "
+      + "The pending tool was not retried. Inspect the current task environment before resuming.",
+      { status: 409, errorType: "invalid_request_error",
+        code: "codex_turn_environment_changed", retryable: false, cause: normalized },
+    );
+  }
   // A completed broker retirement can cancel the out-of-process browser with
   // a generic AbortError. Preserve the authoritative, same-turn native-tool
   // failure rather than incorrectly reporting that ChatGPT stopped responding.
@@ -1355,6 +1367,50 @@ export function createChatGptWebAdapter(
                       && source?.settledOutcome()?.type === "final";
                     const retainedKey = source?.conversationKey();
                     if (!source || !retainedKey) {
+                      // Native /compact arrives after Codex has recorded a
+                      // function_call_output but often BEFORE its ordinary
+                      // /responses round. An unmatched retained conversation
+                      // key must not strand the native command until timeout.
+                      const unindexedSource = chatGptTurnSessions.findActiveNativeCompactionSource(
+                        parsed, executionNamespace + ":" + chatGptThreadOwnershipKey(parsed),
+                      );
+                      if (unindexedSource) {
+                        handoffPhase = "unindexed_native_tool_settlement";
+                        armHandoffDeadline();
+                        retainOwnershipUntil(unindexedSource.physicalSettlement);
+                        const pendingCount = unindexedSource.outstanding().length;
+                        await settleActiveCompactionSource(
+                          parsed, unindexedSource, structuredBroker!, operationSignal,
+                        );
+                        console.info("[chatgpt-web] native_compaction_unindexed_tool_results_settled "
+                          + JSON.stringify({
+                            traceId: unindexedSource.traceId ?? "unknown",
+                            pendingTools: pendingCount,
+                            outcome: "browser_and_broker_settled",
+                          }));
+                        const oldConversation = unindexedSource.conversationKey();
+                        if (oldConversation) {
+                          await withAbort(
+                            chatGptTurnSessions.retireConversationAndWait(oldConversation),
+                            operationSignal,
+                          );
+                        }
+                      } else if (chatGptTurnSessions.hasUnresolvedNativeCompactionToolOwner(
+                        parsed, executionNamespace + ":" + chatGptThreadOwnershipKey(parsed),
+                      )) {
+                        // The compact request did not carry a trustworthy
+                        // result for an extant native tool. Returning a
+                        // typed blocker is safer than racing another browser
+                        // while the live MCP call expires independently.
+                        throw new ChatGptWebAdapterError(
+                          "Native compaction could not verify the pending tool result for this active Codex turn. "
+                          + "The current command was not retried and the original tool owner is retained.",
+                          {
+                            status: 409, errorType: "invalid_request_error",
+                            code: "COMPACTION_PENDING_NATIVE_TOOL_RESULTS", retryable: false,
+                          },
+                        );
+                      }
                       return await runFreshCompaction("source_unavailable_before_handoff");
                     }
                     // Renew only for observed source activity, never an idle helper heartbeat.
@@ -1580,6 +1636,7 @@ export function createChatGptWebAdapter(
         };
         const emitRoundEvent = (event: AdapterEvent): void => emitRoundEvents([event]);
         let awaitingRuntime = false;
+        let nativeToolStage = "round_replay";
         try {
           await session.runExclusive(async () => {
             const replay = session.roundEvents(roundKey);
@@ -1648,8 +1705,10 @@ export function createChatGptWebAdapter(
             if (session.runtime.mode === "tools") {
               turnToken = await withAbort(session.runtime.token, incoming.abortSignal);
               if (!environment) throw new Error("Tool-capable ChatGPT web runtime lost its trusted environment");
+              nativeToolStage = "environment_update";
               await broker.updateEnvironment(turnToken, environment);
 
+              nativeToolStage = "tool_result_lookup";
               const outstanding = session.outstanding();
               if (outstanding.length > 0) {
                 const results = currentToolResults(parsed, session);
@@ -1671,6 +1730,7 @@ export function createChatGptWebAdapter(
                 // response and its tool context are still authoritative. A tool
                 // result is the only safe passive checkpoint boundary; /goal may
                 // otherwise finish with >71K canonical tokens and no rebootstrap.
+                nativeToolStage = "checkpoint_admission";
                 const checkpointOwner = session.runtime.conversationKey;
                 const checkpointEligible = !parsed._compactionRequest && !manualRequest
                   && parsed.modelId !== CHATGPT_WEB_LUNA_MODEL_ID
@@ -1709,6 +1769,7 @@ export function createChatGptWebAdapter(
                     }));
                   }
                 }
+                nativeToolStage = "tool_result_delivery";
                 try {
                   for (const [resultIndex, message] of results.entries()) {
                     const nativeResult=chatGptWebBrokerResult(message);
@@ -1860,6 +1921,7 @@ export function createChatGptWebAdapter(
               let nextText = waitForText();
               for (;;) {
                 awaitingRuntime = true;
+                nativeToolStage = "browser_wait";
                 const next = await withAbort(
                   Promise.race([
                     ...(nextTools ? [nextTools] : []),
@@ -1937,6 +1999,34 @@ export function createChatGptWebAdapter(
           const settled = awaitingRuntime ? session.settledOutcome() : undefined;
           if (settled?.type === "error") error = settled.error;
           const turnError = submittedTurnFailure(session, error, parsed);
+          // No raw tool outputs, prompts, file paths or error messages.
+          // When a native tool-result round fails, retain enough bounded
+          // causal state to distinguish an unexpected broker retirement
+          // from HTTP observer cancellation or a deterministic validation
+          // error, instead of diagnosing every failure as "stopped responding".
+          if (session.outstanding().length > 0) {
+            console.warn("[chatgpt-web] native_tool_result_round_failed " + JSON.stringify({
+              traceId: session.traceId ?? "unknown",
+              phase: session.runtime.submission?.phase ?? "unknown",
+              outstandingTools: session.outstanding().length,
+              errorName: error instanceof Error ? error.name : "unknown",
+              upstreamCode: error instanceof ChatGptWebAdapterError ? error.code : undefined,
+              finalCode: turnError instanceof ChatGptWebAdapterError ? turnError.code : undefined,
+              observerAborted: incoming.abortSignal?.aborted === true,
+              awaitingRuntime,
+              failureStage: nativeToolStage,
+              failureClass: error instanceof Error && error.message ===
+                "Codex turn environment changed during an active ChatGPT tool loop"
+                ? "environment_authority_changed"
+                : error instanceof Error && error.message === "turn token is invalid or expired"
+                  ? "broker_token_expired"
+                  : error instanceof Error && error.message.startsWith("Codex returned duplicate results for tool call")
+                    ? "duplicate_tool_result"
+                    : error instanceof Error && /^Codex returned \d+ of \d+ results for a parallel ChatGPT tool batch$/.test(error.message)
+                      ? "partial_batch"
+                      : "unclassified",
+            }));
+          }
           const autoCompactTransportFailure = turnError instanceof ChatGptWebAdapterError
             && (turnError.code === "browser_prompt_too_long"
               || turnError.code === "message_length_exceeds_limit");

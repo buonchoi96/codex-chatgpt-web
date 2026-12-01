@@ -44,6 +44,54 @@ test("Luna Bigger Context reaches the adapter for every Free route and response 
   }
 });
 
+test("a completed native tool SSE round retains browser ownership after client detaches", async () => {
+  const config = defaultConfig("browser-only");
+  const client = new AbortController();
+  let browserObserver: AbortSignal | undefined;
+  let releaseBrowser!: () => void;
+  const holdBrowser = new Promise<void>(resolve => { releaseBrowser = resolve; });
+  let adapterFinished!: () => void;
+  const finished = new Promise<void>(resolve => { adapterFinished = resolve; });
+  const response = await responseRequest(new Request("http://127.0.0.1/v1/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    signal: client.signal,
+    body: JSON.stringify({
+      model: "chatgpt-web/high",
+      stream: true,
+      client_metadata: {
+        "x-codex-turn-metadata": JSON.stringify({
+          thread_id: "thread_native_tool_round_detach",
+          turn_id: "turn_native_tool_round_detach",
+        }),
+      },
+      input: [{ type: "message", role: "user", id: "msg_tool_round_detach",
+        content: [{ type: "input_text", text: "Synthetic native tool round" }] }],
+    }),
+  }), config, () => ({
+    name: "tool-round-detach-test",
+    async runTurn(_parsed, incoming, emit) {
+      browserObserver = incoming.abortSignal;
+      try {
+        emit({ type: "done", stopReason: "tool_use", endTurn: false,
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, estimated: true } });
+        await holdBrowser;
+      } finally {
+        adapterFinished();
+      }
+    },
+  }));
+  try {
+    const output = await response.text();
+    expect({ status: response.status, output }).toEqual({ status: 200, output: expect.stringContaining("event: response.completed") });
+    client.abort("native tool response already complete");
+    expect(browserObserver?.aborted).toBe(false);
+  } finally {
+    releaseBrowser();
+    if (browserObserver) await finished;
+  }
+});
+
 async function waitForTurnCount(turns: HttpTurnCounter, expected: number): Promise<void> {
   const deadline = Date.now() + 1_000;
   while (turns.count() !== expected && Date.now() < deadline) await Bun.sleep(5);

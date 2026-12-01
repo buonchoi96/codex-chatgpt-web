@@ -7,6 +7,9 @@ export interface CodexParsedRequest {
   _rawBody?: unknown;
   /** Set only by the trusted Web route, never parsed from caller-supplied model metadata. */
   _chatgptModelFamily?: "5.6" | "6";
+  /** Authenticated source user revision before a trusted local auto-compaction.
+   * Never copied to the native request, only to the in-process browser owner. */
+  _autoCompactSourceInstruction?: string;
   /** Number of leading raw input items restored from local previous_response_id state. */
   _replayPrefixLen?: number;
   /**
